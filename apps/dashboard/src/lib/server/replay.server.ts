@@ -11,11 +11,11 @@ import {
   artifacts as artifactsT,
   assertions as assertionsT,
   baselines as baselinesT,
-  buildResolver,
+  buildResolveContext,
   createBugTaskFromRun,
   getAuthState,
   resolveBugTaskOnPass,
-  resolveStepValues,
+  resolveStepForOrigin,
   results as resultsT,
   steps as stepsT,
   suiteCases as suiteCasesT,
@@ -58,7 +58,10 @@ export async function replayCase(caseId: string, opts: { account?: string } = {}
   // resolve {{account.*}}/{{var.*}} against the case's app config (templates stay in storage).
   // a variation run also binds the generic {{account.<field>}} to opts.account.
   const caseApp = d.select().from(testCasesT).where(eq(testCasesT.id, caseId)).all()[0]?.appKey
-  const vars = caseApp ? buildResolver(d, caseApp, opts.account) : {}
+  const ctx = caseApp ? buildResolveContext(d, caseApp, opts.account) : { vars: {}, secretKeys: new Set<string>() }
+  // secrets are only substituted for the app origin (its `baseURL` variable); a stored step that
+  // would carry one anywhere else is refused (blocked) and never executed. No baseURL: refused.
+  const appBaseURL = ctx.vars['var.baseURL']
   // reuse captured auth so gated routes work without re-login steps (prefer the variation's account)
   const savedAuth = caseApp ? (getAuthState(d, caseApp, opts.account) ?? getAuthState(d, caseApp)) : undefined
 
@@ -73,16 +76,15 @@ export async function replayCase(caseId: string, opts: { account?: string } = {}
   try {
     for (const s of stepRows) {
       const asserts = d.select().from(assertionsT).where(eq(assertionsT.stepId, s.id)).all().map((a) => a.spec)
-      const spec = resolveStepValues(
-        { kind: s.kind, action: s.action, target: (s.target ?? undefined) as never, params: (s.params ?? undefined) as never, assertions: asserts as never },
-        vars,
-      )
+      const raw = { kind: s.kind, action: s.action, target: (s.target ?? undefined) as never, params: (s.params ?? undefined) as never, assertions: asserts as never }
       let res: StepResult
       if (s.kind === 'web') {
         web ??= await WebSession.launch({ headless: true, snapshotDir: SNAPSHOT_DIR, recordVideoDir: join(VIDEO_TMP, run!.id), ...(savedAuth ? { storageState: savedAuth as { cookies?: unknown[]; origins?: unknown[] } } : {}) })
-        res = await web.execute(spec)
+        const g = resolveStepForOrigin(raw, ctx, { baseURL: appBaseURL, currentURL: web.page.url() })
+        res = g.ok ? await web.execute(g.step) : { verdict: 'blocked', durationMs: 0, message: g.message }
       } else if (s.kind === 'api') {
-        res = await executeApi(spec)
+        const g = resolveStepForOrigin(raw, ctx, { baseURL: appBaseURL })
+        res = g.ok ? await executeApi(g.step) : { verdict: 'blocked', durationMs: 0, message: g.message }
       } else {
         res = { verdict: 'blocked', durationMs: 0, message: 'db steps need a fixture to replay' }
       }

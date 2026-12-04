@@ -17,11 +17,12 @@ import {
   type ProbaDb,
   artifacts as artifactsT,
   assertions as assertionsT,
-  buildResolver,
+  type ResolveContext,
+  buildResolveContext,
   getAuthState,
   knowledge as knowledgeT,
   resolveBugTaskOnPass,
-  resolveStepValues,
+  resolveStepForOrigin,
   saveAuthState,
   results as resultsT,
   sessions as sessionsT,
@@ -89,6 +90,8 @@ export class Recorder {
   private caseId?: string
   private ordinal = 0
   private appKey = ''
+  /** the open session's baseURL: the only origin secrets are sent to (see resolveStepForOrigin) */
+  private baseURL?: string
 
   constructor(
     private readonly db: ProbaDb,
@@ -100,6 +103,7 @@ export class Recorder {
     input: OpenSessionInput,
   ): Promise<{ sessionId: string; knownSelectors: number; authReused: boolean }> {
     this.appKey = input.appKey
+    this.baseURL = input.baseURL
     const [session] = this.db
       .insert(sessionsT)
       .values({ appKey: input.appKey, charter: input.charter, status: 'open' })
@@ -158,22 +162,47 @@ export class Recorder {
   async act(step: StepSpec): Promise<StepResult> {
     if (!this.web) throw new Error('no open session')
     // execute with {{account.*}}/{{var.*}} resolved, but store the template (secret-free, re-runnable)
-    const result = await this.web.execute(this.resolve(step))
+    const result = await this.runStep(step, this.context(this.appKey), this.web)
     this.persistStep(step, result)
     return result
   }
 
   /** Execute + record an API step. */
   async request(step: StepSpec): Promise<StepResult> {
-    const result = await executeApi(this.resolve(step))
+    const result = await this.runStep(step, this.context(this.appKey), this.web)
     this.persistStep(step, result)
     return result
   }
 
-  /** Resolve {{account.*}}/{{var.*}} placeholders for execution, against this app's config. */
-  private resolve(step: StepSpec): StepSpec {
-    if (!this.appKey) return step
-    return resolveStepValues(step, buildResolver(this.db, this.appKey))
+  /** Resolver for an app's {{account.*}}/{{var.*}} (empty when there is no app). */
+  private context(appKey: string | undefined, account?: string): ResolveContext {
+    return appKey
+      ? buildResolveContext(this.db, appKey, account)
+      : { vars: {}, secretKeys: new Set() }
+  }
+
+  /**
+   * Resolve placeholders and execute one step. Secrets are substituted only for the app origin:
+   * the open session's baseURL, else the app's `baseURL` variable. A refused step is `blocked`
+   * and is never executed, so nothing reaches the other origin.
+   */
+  private async runStep(
+    raw: StepSpec,
+    ctx: ResolveContext,
+    web: WebSession | undefined,
+  ): Promise<StepResult> {
+    const guarded = resolveStepForOrigin(raw, ctx, {
+      baseURL: this.baseURL ?? ctx.vars['var.baseURL'],
+      currentURL: raw.kind === 'web' ? web?.page.url() : undefined,
+    })
+    if (!guarded.ok) return { verdict: 'blocked', durationMs: 0, message: guarded.message }
+    const step = guarded.step
+    if (step.kind === 'api') return executeApi(step)
+    if (step.kind === 'web') {
+      if (!web) return { verdict: 'blocked', durationMs: 0, message: 'no open session' }
+      return web.execute(step)
+    }
+    return { verdict: 'blocked', durationMs: 0, message: 'db replay needs a fixture' }
   }
 
   private persistStep(step: StepSpec, result: StepResult): void {
@@ -305,16 +334,9 @@ export class Recorder {
     const verdicts: string[] = []
     // resolve {{account.*}}/{{var.*}} against the case's app (falls back to the open session)
     const tc = this.db.select().from(testCasesT).where(eq(testCasesT.id, id)).all()[0]
-    const appKey = tc?.appKey || this.appKey
-    const vars = appKey ? buildResolver(this.db, appKey) : {}
+    const ctx = this.context(tc?.appKey || this.appKey)
     for (const raw of this.loadCaseSteps(id)) {
-      const step = resolveStepValues(raw, vars)
-      let result: StepResult
-      if (step.kind === 'api') result = await executeApi(step)
-      else if (step.kind === 'web') {
-        if (!this.web) result = { verdict: 'blocked', durationMs: 0, message: 'no open session' }
-        else result = await this.web.execute(step)
-      } else result = { verdict: 'blocked', durationMs: 0, message: 'db replay needs a fixture' }
+      const result = await this.runStep(raw, ctx, this.web)
       verdicts.push(result.verdict)
       this.db
         .insert(resultsT)
@@ -427,7 +449,7 @@ export class Recorder {
       for (const caseId of caseIds) {
         const tc = this.db.select().from(testCasesT).where(eq(testCasesT.id, caseId)).all()[0]
         const appKey = tc?.appKey || this.appKey
-        const vars = appKey ? buildResolver(this.db, appKey, account) : {}
+        const ctx = this.context(appKey, account)
         const auth = appKey
           ? (getAuthState(this.db, appKey, account) ?? getAuthState(this.db, appKey))
           : undefined
@@ -443,11 +465,7 @@ export class Recorder {
           .all()
         let caseFailed = false
         for (const raw of this.loadCaseSteps(caseId)) {
-          const step = resolveStepValues(raw, vars)
-          let result: StepResult
-          if (step.kind === 'api') result = await executeApi(step)
-          else if (step.kind === 'web') result = await web.execute(step)
-          else result = { verdict: 'blocked', durationMs: 0, message: 'db replay needs a fixture' }
+          const result = await this.runStep(raw, ctx, web)
           if (result.verdict !== 'passed') caseFailed = true
           this.db
             .insert(resultsT)
@@ -624,6 +642,7 @@ export class Recorder {
 
   async closeSession(): Promise<void> {
     await this.web?.close()
+    this.baseURL = undefined
     if (this.sessionId) {
       this.db
         .update(sessionsT)

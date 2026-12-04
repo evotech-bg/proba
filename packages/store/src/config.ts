@@ -220,3 +220,116 @@ export function resolveStepValues<
   }
   return next
 }
+
+// ── secrets are bound to the app's origin ────────────────────────────────────
+// A secret placeholder ({{var.x}} stored with secret=true, or any {{account.*}} field of a
+// secret account) is substituted ONLY when the step goes to the app's own origin. Otherwise
+// an agent steered by text in a response (prompt injection) could send the real value to any
+// address it is told to. Fail safe: no valid http(s) baseURL, no known target, a different
+// origin or a non-http(s) scheme all refuse, the step stays unresolved and nothing is sent.
+
+/** The resolver map plus which of its keys hold secret values. */
+export interface ResolveContext {
+  vars: Record<string, string>
+  secretKeys: Set<string>
+}
+
+/** Like buildResolver, but also records which keys are secret (for the origin guard). */
+export function buildResolveContext(
+  db: ProbaDb,
+  appKey: string,
+  activeAccount?: string,
+): ResolveContext {
+  const vars = buildResolver(db, appKey, activeAccount)
+  const secretKeys = new Set<string>()
+  const { accounts, vars: varRows } = listAppConfig(db, appKey)
+  for (const a of accounts) {
+    if (!a.secret) continue
+    for (const k of Object.keys(a.fields)) {
+      secretKeys.add(`account.${a.name}.${k}`)
+      if (a.name === activeAccount) secretKeys.add(`account.${k}`)
+    }
+  }
+  for (const v of varRows) if (v.secret) secretKeys.add(`var.${v.name}`)
+  return { vars, secretKeys }
+}
+
+/** http(s) origin of a URL (relative URLs resolve against `base`), or undefined. */
+export function httpOrigin(url: string | undefined, base?: string): string | undefined {
+  if (!url) return undefined
+  try {
+    const u = base ? new URL(url, base) : new URL(url)
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.origin : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** The strings resolveStepValues substitutes in: the locator value and top-level string params. */
+function templatedStrings(step: {
+  target?: { value?: string } | null
+  params?: Record<string, unknown> | null
+}): string[] {
+  const out: string[] = []
+  if (typeof step.target?.value === 'string') out.push(step.target.value)
+  for (const v of Object.values(step.params ?? {})) if (typeof v === 'string') out.push(v)
+  return out
+}
+
+export type GuardedResolve<T> = { ok: true; step: T } | { ok: false; message: string }
+
+/**
+ * Resolve a step's placeholders for execution, binding secrets to the app's origin.
+ *
+ * The target is `params.url` when the step has one (navigate, API request; relative URLs
+ * resolve against `baseURL`), otherwise `currentURL` (the page a fill/click acts on).
+ * Steps without secret placeholders resolve as before. With secrets, the target origin must
+ * equal the origin of `baseURL`; if not, the result is a refusal whose message names the
+ * placeholders and origins but never a secret value.
+ */
+export function resolveStepForOrigin<
+  T extends { target?: { value?: string } | null; params?: Record<string, unknown> | null },
+>(
+  step: T,
+  ctx: ResolveContext,
+  opts: { baseURL?: string; currentURL?: string },
+): GuardedResolve<T> {
+  const used = new Set<string>()
+  for (const s of templatedStrings(step)) {
+    for (const m of s.matchAll(/\{\{\s*([\w.-]+)\s*\}\}/g)) {
+      const key = m[1]!
+      if (ctx.secretKeys.has(key) && key in ctx.vars) used.add(`{{${key}}}`)
+    }
+  }
+  if (used.size === 0) return { ok: true, step: resolveStepValues(step, ctx.vars) }
+
+  const refs = [...used].join(', ')
+  const refuse = (why: string): GuardedResolve<T> => ({
+    ok: false,
+    message: `refused: secret ${refs} not substituted and nothing was sent. ${why}`,
+  })
+
+  const appOrigin = httpOrigin(opts.baseURL)
+  if (!appOrigin)
+    return refuse(
+      'The app has no valid http(s) baseURL to bind secrets to (open the session with baseURL, or set the app variable baseURL).',
+    )
+
+  // target computed twice: with only the public values (safe to name in a message) and fully
+  // resolved (what would really be sent). Both must be the app origin.
+  const publicVars: Record<string, string> = {}
+  for (const [k, v] of Object.entries(ctx.vars)) if (!ctx.secretKeys.has(k)) publicVars[k] = v
+  const targetOf = (s: T): string | undefined =>
+    typeof s.params?.url === 'string' ? s.params.url : opts.currentURL
+  const publicTarget = targetOf(resolveStepValues(step, publicVars))
+  const resolved = resolveStepValues(step, ctx.vars)
+  const publicOrigin = httpOrigin(publicTarget, opts.baseURL)
+  const realOrigin = httpOrigin(targetOf(resolved), opts.baseURL)
+  if (publicOrigin !== appOrigin || realOrigin !== appOrigin) {
+    const where = publicOrigin ?? 'an unknown or non-http(s) target'
+    return refuse(
+      `Secrets are only sent to the app origin ${appOrigin}; this step targets ${where}.`,
+    )
+  }
+  return { ok: true, step: resolved }
+}

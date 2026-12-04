@@ -30,6 +30,9 @@ export {
   buildResolver,
   resolveTemplate,
   resolveStepValues,
+  resolveStepForOrigin,
+  buildResolveContext,
+  httpOrigin,
   hasTemplate,
   saveAuthState,
   getAuthState,
@@ -38,4 +41,6 @@ export {
   type AccountEntry,
   type VarEntry,
   type AppConfigView,
+  type ResolveContext,
+  type GuardedResolve,
 } from './config'
