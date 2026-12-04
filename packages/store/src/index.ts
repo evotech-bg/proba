@@ -43,4 +43,5 @@ export {
   type AppConfigView,
   type ResolveContext,
   type GuardedResolve,
+  type OriginBinding,
 } from './config'

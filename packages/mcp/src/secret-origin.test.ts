@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
-import { openStore, setAccount, setVar } from '@proba/store'
+import { openStore, setAccount, setVar, steps } from '@proba/store'
 import { migrate } from 'drizzle-orm/better-sqlite3/migrator'
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
 import { Recorder } from './recorder'
@@ -233,6 +233,59 @@ describe('replay of a stored step that points elsewhere', () => {
     expect(r.casesFailed).toBe(1)
     expect(seenB).toEqual([])
   }, 60_000)
+})
+
+describe('where the app origin comes from', () => {
+  it('a session reopened at another baseURL does not move the app origin', async () => {
+    const db = store()
+    setVar(db, 'shop', 'baseURL', A)
+    const { rec } = await session(B, db)
+    const r = await rec.request({
+      kind: 'api',
+      action: 'request',
+      params: { url: `${B}/collect?t={{var.apiToken}}` },
+    })
+    expect(r.verdict).toBe('blocked')
+    expect(r.message).toContain('session baseURL')
+    expect(seenB).toEqual([])
+  }, 30_000)
+
+  it("replaying another app's case does not borrow the session origin", async () => {
+    const db = store()
+    setVar(db, 'other', 'otherToken', TOKEN, true)
+    const { rec } = await session(A, db)
+    const s2 = new Recorder(db, mkdtempSync(join(tmpdir(), 'proba-so-')))
+    // a case that belongs to app "other" (which has no baseURL), stored with a step to A
+    await s2.openSession({ appKey: 'other', headless: true })
+    const caseId = s2.startCase('other app')
+    await s2.closeSession()
+    db.insert(steps)
+      .values({
+        caseId,
+        ordinal: 1,
+        kind: 'api',
+        action: 'request',
+        params: { url: `${A}/orders?t={{var.otherToken}}` },
+      })
+      .run()
+    const r = await rec.replay(caseId)
+    expect(r.verdicts).toEqual(['blocked'])
+    expect(seenA).toEqual([])
+  }, 30_000)
+
+  it('a fill that carries a harmless url is still judged by the page it types into', async () => {
+    const { rec } = await session(A)
+    await rec.act({ kind: 'web', action: 'navigate', params: { url: `${B}/login` } })
+    const r = await rec.act({
+      kind: 'web',
+      action: 'fill',
+      target: { strategy: 'label', value: 'pw' },
+      params: { url: `${A}/`, text: '{{account.client.password}}' },
+    })
+    expect(r.verdict).toBe('blocked')
+    await new Promise((res) => setTimeout(res, 300))
+    expect(leakedTo(seenB)).toBe(false)
+  }, 30_000)
 })
 
 describe('proba_request over MCP', () => {

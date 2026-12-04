@@ -124,4 +124,54 @@ describe('resolveStepForOrigin', () => {
     const ok = resolveStepForOrigin(step, c, { baseURL: BASE, currentURL: `${BASE}/` })
     expect(ok.ok && ok.step.target.value).toBe('c@shop.test')
   })
+
+  it('chooses the target by action: a fill carrying a harmless url still checks the page', () => {
+    const c = ctx()
+    const fill = {
+      kind: 'web',
+      action: 'fill',
+      params: { url: `${BASE}/`, text: '{{account.client.password}}' },
+    }
+    const r = resolveStepForOrigin(fill, c, {
+      baseURL: BASE,
+      currentURL: 'https://phish.test/login',
+    })
+    expect(r.ok).toBe(false)
+    if (!r.ok) expect(r.message).toContain('https://phish.test')
+  })
+
+  it('a navigate is judged by its url, not by the page it leaves', () => {
+    const c = ctx()
+    const nav = { kind: 'web', action: 'navigate', params: { url: `${BASE}/?t={{var.apiToken}}` } }
+    const r = resolveStepForOrigin(nav, c, { baseURL: BASE, currentURL: 'https://other.test/' })
+    expect(r.ok).toBe(true)
+  })
+
+  it('the app baseURL variable wins; a session baseURL elsewhere is refused', () => {
+    const c = ctx()
+    const step = api('https://other.test/c?t={{var.apiToken}}')
+    const r = resolveStepForOrigin(step, c, {
+      baseURL: BASE,
+      sessionBaseURL: 'https://other.test',
+    })
+    expect(r.ok).toBe(false)
+    if (!r.ok) expect(r.message).toContain('session baseURL')
+    const same = resolveStepForOrigin(api(`${BASE}/c?t={{var.apiToken}}`), c, {
+      baseURL: BASE,
+      sessionBaseURL: `${BASE}/app`,
+    })
+    expect(same.ok).toBe(true)
+  })
+
+  it('falls back to the session baseURL when the app sets none', () => {
+    const c = ctx()
+    const r = resolveStepForOrigin(api(`${BASE}/c?t={{var.apiToken}}`), c, {
+      sessionBaseURL: BASE,
+    })
+    expect(r.ok).toBe(true)
+    const away = resolveStepForOrigin(api('https://other.test/?t={{var.apiToken}}'), c, {
+      sessionBaseURL: BASE,
+    })
+    expect(away.ok).toBe(false)
+  })
 })
