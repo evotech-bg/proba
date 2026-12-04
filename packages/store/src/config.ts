@@ -361,5 +361,15 @@ export function resolveStepForOrigin<
     return refuse(
       `Secrets are only sent to the app origin ${origin}; this step targets ${away ?? 'an unknown or non-http(s) target'}.`,
     )
+  // run exactly what was checked: a relative url becomes absolute against the same base, so an
+  // executor with a different base (another app's session, a fresh browser) cannot re-target it
+  if (typeof resolved.params?.url === 'string')
+    return {
+      ok: true,
+      step: {
+        ...resolved,
+        params: { ...resolved.params, url: new URL(resolved.params.url, relativeTo).href },
+      },
+    }
   return { ok: true, step: resolved }
 }

@@ -273,6 +273,29 @@ describe('where the app origin comes from', () => {
     expect(seenA).toEqual([])
   }, 30_000)
 
+  it("a relative step of another app is not re-based onto the session's browser", async () => {
+    const db = store()
+    setVar(db, 'other', 'otherToken', TOKEN, true)
+    setVar(db, 'other', 'baseURL', A)
+    // the open session (app "shop") browses B; the other app's case is relative and bound to A
+    const { rec } = await session(B, db)
+    const s2 = new Recorder(db, mkdtempSync(join(tmpdir(), 'proba-so-')))
+    await s2.openSession({ appKey: 'other', headless: true })
+    const caseId = s2.startCase('other app relative')
+    await s2.closeSession()
+    db.insert(steps)
+      .values({
+        caseId,
+        ordinal: 1,
+        kind: 'web',
+        action: 'navigate',
+        params: { url: '/login?t={{var.otherToken}}' },
+      })
+      .run()
+    await rec.replay(caseId)
+    expect(leakedTo(seenB)).toBe(false)
+  }, 30_000)
+
   it('a fill that carries a harmless url is still judged by the page it types into', async () => {
     const { rec } = await session(A)
     await rec.act({ kind: 'web', action: 'navigate', params: { url: `${B}/login` } })

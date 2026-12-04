@@ -43,7 +43,8 @@ describe('resolveStepForOrigin', () => {
     const b = resolveStepForOrigin(api('/orders?t={{var.apiToken}}'), c, {
       baseURL: `${BASE}/app/`,
     })
-    expect(b.ok && b.step.params.url).toBe('/orders?t=TOKEN-123')
+    // executed as the absolute URL that was checked, never re-based later
+    expect(b.ok && b.step.params.url).toBe(`${BASE}/orders?t=TOKEN-123`)
   })
 
   it('refuses a secret for another origin and returns nothing resolved', () => {
@@ -173,5 +174,13 @@ describe('resolveStepForOrigin', () => {
       sessionBaseURL: BASE,
     })
     expect(away.ok).toBe(false)
+  })
+
+  it('a relative url is pinned to the base it was checked against', () => {
+    const c = ctx()
+    const nav = { kind: 'web', action: 'navigate', params: { url: '/p?t={{var.apiToken}}' } }
+    const r = resolveStepForOrigin(nav, c, { baseURL: BASE })
+    // whatever base the browser context has, it now goes to the app origin
+    expect(r.ok && r.step.params.url).toBe(`${BASE}/p?t=TOKEN-123`)
   })
 })
