@@ -60,7 +60,7 @@ export function createServer(db: ProbaDb, outDir = '.proba'): McpServer {
         '',
         'Assertions auto-wait (web-first), so you rarely need an explicit wait step. A `wait` step settles the page (bounded network-idle) and is useful right after a login/redirect on apps with persistent connections (Firebase, websockets).',
         '',
-        'Accounts & config: store per-app test accounts and variables with proba_account_set / proba_config_set instead of hardcoding credentials in steps. Reference them in any step value as {{account.<name>.<field>}} or {{var.<name>}} (e.g. {{account.client.email}}); they resolve at run time. proba_config_list shows what an app has. This keeps secrets out of the test artifacts and lets one flow run against different accounts.',
+        'Accounts & config: store per-app test accounts and variables with proba_account_set / proba_config_set instead of hardcoding credentials in steps. Reference them in any step value as {{account.<name>.<field>}} or {{var.<name>}} (e.g. {{account.client.email}}); they resolve at run time. Secret values are only substituted for the app origin (the session baseURL, else the app variable baseURL); a step that would carry one anywhere else is refused and nothing is sent. proba_config_list shows what an app has. This keeps secrets out of the test artifacts and lets one flow run against different accounts.',
         '',
         'Memory: proba_remember persists a discovered fact (selector / quirk / exploration / healing / auth) scoped to the app so future sessions reuse it.',
       ].join('\n'),
@@ -227,12 +227,19 @@ export function createServer(db: ProbaDb, outDir = '.proba'): McpServer {
 
   server.tool(
     'proba_request',
-    'Execute and record an API request with layered assertions (status → schema → body → sla).',
+    'Execute and record an API request with layered assertions (status → schema → body → sla). The request ends as blocked after timeoutMs (default 30000). Secret {{var.*}} / {{account.*}} values are only sent to the session baseURL origin; a request to any other origin is refused.',
     {
       method: z.string().optional(),
       url: z.string(),
       headers: z.record(z.string()).optional(),
       body: z.any().optional(),
+      timeoutMs: z
+        .number()
+        .int()
+        .positive()
+        .max(600_000)
+        .optional()
+        .describe('whole-request deadline in ms (default 30000)'),
       assertions: assertionsSchema,
       description: z.string().optional(),
     },
@@ -241,7 +248,13 @@ export function createServer(db: ProbaDb, outDir = '.proba'): McpServer {
         await recorder.request({
           kind: 'api',
           action: 'request',
-          params: { method: a.method, url: a.url, headers: a.headers, body: a.body },
+          params: {
+            method: a.method,
+            url: a.url,
+            headers: a.headers,
+            body: a.body,
+            ...(a.timeoutMs ? { timeoutMs: a.timeoutMs } : {}),
+          },
           assertions: a.assertions as AssertionSpec[] | undefined,
           description: a.description,
         } satisfies StepSpec),

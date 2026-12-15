@@ -1,5 +1,5 @@
 export * from './types'
-export { executeApi, validateSchema, type ApiRequest } from './api'
+export { DEFAULT_API_TIMEOUT_MS, executeApi, validateSchema, type ApiRequest } from './api'
 export {
   assertRows,
   detectDialect,

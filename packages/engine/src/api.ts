@@ -5,7 +5,12 @@ export interface ApiRequest {
   url: string
   headers?: Record<string, string>
   body?: unknown
+  /** whole-request deadline in ms (connect, headers and body); default DEFAULT_API_TIMEOUT_MS */
+  timeoutMs?: number
 }
+
+/** An API step that has not finished after this long ends as `blocked`. */
+export const DEFAULT_API_TIMEOUT_MS = 30_000
 
 /** Minimal but real JSON-schema subset: type, required, properties (recursive). */
 export function validateSchema(value: unknown, schema: Record<string, unknown>): string[] {
@@ -48,24 +53,32 @@ export async function executeApi(
   step: StepSpec,
   fetchImpl: typeof fetch = fetch,
 ): Promise<StepResult> {
-  const req = step.params as unknown as ApiRequest
+  const req = (step.params ?? {}) as unknown as ApiRequest
+  const timeoutMs =
+    typeof req.timeoutMs === 'number' && req.timeoutMs > 0 ? req.timeoutMs : DEFAULT_API_TIMEOUT_MS
+  // one signal for the whole exchange: it also aborts a body that never finishes
+  const signal = AbortSignal.timeout(timeoutMs)
   const started = performance.now()
+  const failed = (e: unknown): StepResult => ({
+    verdict: 'blocked',
+    durationMs: performance.now() - started,
+    message: signal.aborted ? `request timed out after ${timeoutMs} ms` : `request failed: ${e}`,
+  })
   let res: Response
+  let text: string
+  let durationMs: number
   try {
     res = await fetchImpl(req.url, {
       method: req.method ?? 'GET',
       headers: req.headers,
       body: req.body == null ? undefined : JSON.stringify(req.body),
+      signal,
     })
+    durationMs = performance.now() - started // time to response headers, as before (sla)
+    text = await res.text()
   } catch (e) {
-    return {
-      verdict: 'blocked',
-      durationMs: performance.now() - started,
-      message: `request failed: ${e}`,
-    }
+    return failed(e)
   }
-  const durationMs = performance.now() - started
-  const text = await res.text()
   let json: unknown
   try {
     json = JSON.parse(text)
